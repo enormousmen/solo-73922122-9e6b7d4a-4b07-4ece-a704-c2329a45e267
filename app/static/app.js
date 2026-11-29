@@ -55,6 +55,7 @@
       '<div class="kv">' +
         "<span>SQLite 返回</span><span>busy=" + cp.busy + ", log=" + cp.log +
         ", checkpointed=" + cp.checkpointed + "</span>" +
+        "<span>检查点模式</span><span>" + escapeHtml(cp.mode || "TRUNCATE") + "</span>" +
         "<span>触发方式</span><span>" + escapeHtml(cp.trigger || "—") + "</span>" +
         "<span>journal_mode</span><span>" + escapeHtml(cp.journal_mode || "—") + "</span>" +
         "<span>WAL 尝试前</span><span>" + fmtBytes(cp.before_bytes) + "</span>" +
@@ -74,10 +75,11 @@
       el.innerHTML = "尚未尝试";
       return;
     }
+    const modeLabel = cp.mode === "RESTART" ? "RESTART 检查点" : "截断";
     if (cp.blocked) {
       el.classList.add("blocked");
       el.innerHTML =
-        "<strong>截断受阻</strong>：SQLite 返回 busy=" + cp.busy + "，WAL 仍为 " +
+        "<strong>" + modeLabel + "受阻</strong>：SQLite 返回 busy=" + cp.busy + "，WAL 仍为 " +
         fmtBytes(cp.after_bytes) + "。" +
         (extraNote ? "<br>" + escapeHtml(extraNote) : "") +
         (cp.error ? "<br>错误：" + escapeHtml(cp.error) : "") +
@@ -85,8 +87,12 @@
     } else {
       el.classList.add("success");
       el.innerHTML =
-        "<strong>截断成功</strong>：WAL 由 " + fmtBytes(cp.before_bytes) + " 变为 " +
-        fmtBytes(cp.after_bytes) + "。" + fmtCheckpoint(cp);
+        "<strong>" + modeLabel + "成功</strong>：WAL 由 " + fmtBytes(cp.before_bytes) + " 变为 " +
+        fmtBytes(cp.after_bytes) + "。" +
+        (cp.mode === "RESTART"
+          ? "文件大小可以不变，下一次提交会从第 1 帧复用文件。"
+          : "") +
+        fmtCheckpoint(cp);
     }
   }
 
@@ -99,7 +105,13 @@
       .replace(/'/g, "&#39;");
   }
 
-  window.WB = { $, $$, api, toast, fmtBytes, fmtCheckpoint, renderCheckpointBox, escapeHtml };
+  function framesText(entry) {
+    if (!entry) return "—";
+    if (entry.measured) return entry.frames + " 帧";
+    return "未测得（扫描仍已提交生效）";
+  }
+
+  window.WB = { $, $$, api, toast, fmtBytes, fmtCheckpoint, renderCheckpointBox, escapeHtml, framesText };
 
   // --------------------------------------------------------------- 维护页
   if (!document.getElementById("state-panel")) return;
@@ -111,6 +123,34 @@
     el.className = "metric-value" + (cls ? " " + cls : "");
   }
 
+  function renderWriteLedger(writes) {
+    const tbody = $("#writes-body");
+    if (!tbody) return;
+    if (!writes || !writes.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">本次运行还没有提交过补录或更正。</td></tr>';
+      return;
+    }
+    tbody.innerHTML = writes
+      .map((w) => {
+        const frames = w.measured
+          ? '<span class="frames">' + w.frames + " 帧</span>"
+          : '<span class="frames-unmeasured" title="' +
+            escapeHtml(w.reason || "WAL 帧表不可读") + '">未测得</span>';
+        const rev = w.revision > 1 ? '<span class="rev">v' + w.revision + "</span>" : "v1";
+        return (
+          "<tr>" +
+          '<td class="mono">' + w.seq + "</td>" +
+          '<td class="mono">#' + w.scan_id + ' <span class="muted">' + escapeHtml(w.waybill_no) + "</span></td>" +
+          "<td>" + (w.action === "insert" ? "补录" : "更正") + "</td>" +
+          "<td>" + rev + "</td>" +
+          "<td>" + frames + "</td>" +
+          '<td class="mono">' + escapeHtml(w.at) + "</td>" +
+          "</tr>"
+        );
+      })
+      .join("");
+  }
+
   function renderState(state) {
     if (!state) return;
     setMetric("m-journal", state.journal_mode);
@@ -120,7 +160,10 @@
     const pinned = state.pinned_reports || [];
     setMetric("m-pinned", pinned.length + " 份", pinned.length ? "danger" : "ok");
     renderCheckpointBox($("#checkpoint-result"), state.last_checkpoint, null);
+    const restarts = (state.last_checkpoints || {})["manual:RESTART"];
+    if (restarts) renderCheckpointBox($("#restart-result"), restarts, null);
     renderReports(state.reports || []);
+    renderWriteLedger(state.writes);
   }
 
   function renderReports(reports) {
@@ -185,13 +228,16 @@
     toast("状态已刷新", "ok");
   });
 
-  $("#btn-checkpoint")?.addEventListener("click", async () => {
-    const btn = $("#btn-checkpoint");
-    btn.disabled = true;
+  async function runCheckpoint(mode) {
+    const isRestart = mode === "RESTART";
+    const btn = isRestart ? $("#btn-restart-checkpoint") : $("#btn-checkpoint");
+    const box = isRestart ? $("#restart-result") : $("#checkpoint-result");
+    const label = isRestart ? "RESTART 检查点" : "截断";
+    if (btn) btn.disabled = true;
     try {
-      const data = await api("/api/checkpoint", { method: "POST" });
+      const data = await api("/api/checkpoint", { method: "POST", body: { mode: mode } });
       renderCheckpointBox(
-        $("#checkpoint-result"),
+        box,
         data.checkpoint,
         data.pinned_reports && data.pinned_reports.length
           ? "有 " + data.pinned_reports.length + " 份报表仍占用 WAL，可到报表页或上方列表解除。"
@@ -199,16 +245,20 @@
       );
       await refreshState();
       toast(
-        data.checkpoint.blocked ? "截断受阻：WAL 仍被读事务占用" : "截断成功",
+        data.checkpoint.blocked
+          ? label + "受阻：WAL 仍被读事务占用"
+          : label + "成功",
         data.checkpoint.blocked ? "err" : "ok"
       );
     } catch (err) {
-      toast("截断请求失败：" + err.message, "err");
+      toast(label + "请求失败：" + err.message, "err");
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
-  });
+  }
 
+  $("#btn-checkpoint")?.addEventListener("click", () => runCheckpoint("TRUNCATE"));
+  $("#btn-restart-checkpoint")?.addEventListener("click", () => runCheckpoint("RESTART"));
   $("#reports-list")?.addEventListener("click", async (event) => {
     const btn = event.target.closest("button[data-act]");
     if (!btn) return;
@@ -268,7 +318,9 @@
         const data = await api("/api/scans", { method: "POST", body: payload });
         feedback.classList.add("ok");
         feedback.textContent =
-          "已补录 #" + data.scan.id + "（WAL 当前 " + fmtBytes(data.wal_bytes) + "）。已打开报表的快照不受影响，需重新打开报表才能看到。";
+          "已补录 #" + data.scan.id +
+          "（本次提交写入 " + framesText(data.write) + "；WAL 当前 " + fmtBytes(data.wal_bytes) +
+          "）。已打开报表的快照不受影响，需重新打开报表才能看到。";
         toast("补录已提交", "ok");
         await refreshState();
         setTimeout(() => window.location.reload(), 900);
@@ -319,8 +371,10 @@
         });
         feedback.classList.add("ok");
         feedback.textContent = data.changed
-          ? "已更正 #" + data.scan.id + " 至 v" + data.scan.revision + "（WAL 当前 " + fmtBytes(data.wal_bytes) + "）。已打开报表的快照不受影响。"
-          : "内容没有变化，未生成新版本。";
+          ? "已更正 #" + data.scan.id + " 至 v" + data.scan.revision +
+            "（本次提交写入 " + framesText(data.write) + "；WAL 当前 " + fmtBytes(data.wal_bytes) +
+            "）。已打开报表的快照不受影响。"
+          : "内容没有变化，未生成新版本，也不记入写入记录。";
         toast(data.changed ? "更正已提交" : "内容未变化", data.changed ? "ok" : "info");
         await refreshState();
         if (data.changed) setTimeout(() => window.location.reload(), 900);

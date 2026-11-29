@@ -18,7 +18,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import walstats
+
 SCAN_TYPES = ("揽收", "到件", "转运", "派送", "签收", "异常")
+
+# Keep far more than the 20 shown so the maintenance page can safely request a
+# slightly larger window, while remaining bounded for a long-running process.
+MAX_WRITE_LEDGER = 200
+WRITE_LEDGER_PAGE = 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scans (
@@ -141,6 +148,12 @@ class Store:
         with self._write_lock:
             self._keeper.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.last_checkpoint: dict[str, Any] | None = None
+        # In-memory ledger of commits made in this process, newest first.
+        # It is deliberately not persisted: "本次运行" means since this store
+        # was created, and a restart begins a fresh WAL generation anyway.
+        self.last_checkpoint_by_trigger: dict[str, dict[str, Any]] = {}
+        self._write_ledger: list[dict[str, Any]] = []
+        self._write_seq = 0
         self.seeded_rows = seeded
 
     # ------------------------------------------------------------------ setup
@@ -243,6 +256,63 @@ class Store:
 
     # ---------------------------------------------------------------- writes
 
+    def _wal_snapshot(self) -> walstats.WalSnapshot | None:
+        """Read the WAL frame table; any error means "unmeasured"."""
+
+        return walstats.read_wal_snapshot(wal_path(self.db_path))
+
+    def _record_write(
+        self,
+        *,
+        scan_id: int,
+        revision: int,
+        waybill_no: str,
+        scan_type: str,
+        action: str,
+        at: str,
+        before: walstats.WalSnapshot | None,
+        after: walstats.WalSnapshot | None,
+        reason: str | None,
+    ) -> dict[str, Any]:
+        """Append one successful commit to the in-process ledger.
+
+        Must be called while ``_write_lock`` is held, right after COMMIT, so
+        the before/after WAL snapshots belong to this commit alone.
+        """
+
+        frames = walstats.frames_between(before, after)
+        if frames is None and reason is None:
+            reason = "WAL 帧表不可读或本次提交未产生可识别的新帧"
+        self._write_seq += 1
+        entry = {
+            "seq": self._write_seq,
+            "action": action,
+            "scan_id": scan_id,
+            "revision": revision,
+            "waybill_no": waybill_no,
+            "scan_type": scan_type,
+            "at": at,
+            "frames": frames,
+            "measured": frames is not None,
+            "reason": reason,
+            "wal_before_size": before.size if before is not None else None,
+            "wal_after_size": after.size if after is not None else None,
+            "wal_generation": after.salt_text if after is not None else None,
+        }
+        self._write_ledger.append(entry)
+        del self._write_ledger[:-MAX_WRITE_LEDGER]
+        return entry
+
+    def effective_writes(self, limit: int = WRITE_LEDGER_PAGE) -> list[dict[str, Any]]:
+        """Successful inserts/updates from this run, newest first.
+
+        Failed requests and corrections that changed nothing never reach the
+        ledger, so they do not appear here.
+        """
+
+        limit = max(1, min(int(limit), MAX_WRITE_LEDGER))
+        return [dict(entry) for entry in reversed(self._write_ledger[-limit:])]
+
     def add_scan(
         self,
         *,
@@ -251,9 +321,11 @@ class Store:
         location: str,
         scanned_at: str,
         note: str,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Insert a scan, returning ``(row, ledger_entry)``."""
         now = utc_now_str()
         with self._write_lock:
+            before_wal = self._wal_snapshot()
             self._keeper.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._keeper.execute(
@@ -280,10 +352,28 @@ class Store:
             except Exception:
                 self._keeper.execute("ROLLBACK")
                 raise
-        return dict(row)
+            after_wal = self._wal_snapshot()
+            entry = self._record_write(
+                scan_id=scan_id,
+                revision=int(row["revision"]),
+                waybill_no=waybill_no,
+                scan_type=scan_type,
+                action="insert",
+                at=now,
+                before=before_wal,
+                after=after_wal,
+                reason=None,
+            )
+        return dict(row), entry
 
-    def correct_scan(self, scan_id: int, fields: dict[str, str]) -> tuple[dict[str, Any], bool]:
-        """Update a scan.  Returns (row, changed)."""
+    def correct_scan(
+        self, scan_id: int, fields: dict[str, str]
+    ) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
+        """Update a scan.  Returns ``(row, changed, ledger_entry)``.
+
+        ``ledger_entry`` is ``None`` when nothing changed, because an unchanged
+        request is not a commit and must not appear in the write ledger.
+        """
 
         now = utc_now_str()
         with self._write_lock:
@@ -298,9 +388,10 @@ class Store:
                 if key in fields and fields[key] != before[key]
             ]
             if not changed_fields:
-                return before, False
+                return before, False, None
             assignments = ", ".join(f"{key} = ?" for key in changed_fields)
             params = [fields[key] for key in changed_fields]
+            before_wal = self._wal_snapshot()
             self._keeper.execute("BEGIN IMMEDIATE")
             try:
                 self._keeper.execute(
@@ -324,20 +415,41 @@ class Store:
             except Exception:
                 self._keeper.execute("ROLLBACK")
                 raise
-        return after, True
+            after_wal = self._wal_snapshot()
+            entry = self._record_write(
+                scan_id=scan_id,
+                revision=int(after["revision"]),
+                waybill_no=str(after["waybill_no"]),
+                scan_type=str(after["scan_type"]),
+                action="update",
+                at=now,
+                before=before_wal,
+                after=after_wal,
+                reason=None,
+            )
+        return after, True, entry
 
-    def try_checkpoint(self, trigger: str) -> dict[str, Any]:
-        """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` and record the raw result.
+    def try_checkpoint(self, trigger: str, mode: str = "TRUNCATE") -> dict[str, Any]:
+        """Run ``PRAGMA wal_checkpoint(<mode>)`` and record the raw result.
+
+        ``TRUNCATE`` is the original "截断" action.  ``RESTART`` leaves the file
+        size alone but makes the next writer reuse it from frame 1 under a new
+        generation salt, which is what lets the ledger keep counting frames
+        correctly when the WAL file is reused at the same size.
 
         A pinned reader makes SQLite wait on locks, so the busy timeout is
         lowered for this call only: the operator should see "busy" quickly
         instead of a five-second stall.
         """
 
+        mode = mode.upper()
+        if mode not in ("TRUNCATE", "RESTART"):
+            raise ValueError(f"不支持的检查点模式: {mode}")
         started = time.monotonic()
         before = self.current_wal_size()
         result: dict[str, Any] = {
             "trigger": trigger,
+            "mode": mode,
             "at": utc_now_str(),
             "busy": None,
             "log": None,
@@ -353,7 +465,9 @@ class Store:
                 result["journal_mode"] = self.journal_mode()
                 self._keeper.execute("PRAGMA busy_timeout = 300")
                 try:
-                    row = self._keeper.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    row = self._keeper.execute(
+                        f"PRAGMA wal_checkpoint({mode})"
+                    ).fetchone()
                 finally:
                     self._keeper.execute("PRAGMA busy_timeout = 5000")
                 if row is not None:
@@ -366,6 +480,7 @@ class Store:
             result["after_bytes"] = self.current_wal_size()
         result["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
         self.last_checkpoint = result
+        self.last_checkpoint_by_trigger[f"{trigger}:{mode}"] = result
         return result
 
     # ---------------------------------------------------------------- teardown

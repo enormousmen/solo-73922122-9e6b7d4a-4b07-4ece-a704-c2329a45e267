@@ -68,11 +68,13 @@ a { color: var(--accent-2); }
 }
 .layout > .panel:nth-child(1) { grid-column: 1; }
 .layout > .panel:nth-child(2) { grid-column: 2; }
+.layout > .panel.writes-panel { grid-column: 1 / -1; }
 .layout > .panel { min-width: 0; }
 
 @media (max-width: 1040px) {
   .layout { grid-template-columns: 1fr; }
   .layout > .panel:nth-child(n) { grid-column: 1; }
+  .layout > .panel.writes-panel { grid-column: 1; }
 }
 
 .panel {
@@ -137,7 +139,10 @@ a { color: var(--accent-2); }
   padding: 12px;
   background: #131c25;
 }
-.checkpoint-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; margin-bottom: 10px; }
+.checkpoint-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; margin-bottom: 6px; }
+.checkpoint-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.checkpoint-hint { margin: 0 0 8px; }
+#restart-result { margin-top: 8px; }
 
 .checkpoint-result {
   font-family: var(--mono);
@@ -222,6 +227,10 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 .tag-签收 { background: #1e4936; color: #8fe0a8; }
 .tag-异常 { background: #4d2323; color: #f0a0a0; }
 .rev { color: var(--warn); font-family: var(--mono); font-size: 12px; }
+.frames { color: var(--accent); font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.frames-unmeasured { color: var(--warn); font-size: 12px; border-bottom: 1px dotted var(--warn); cursor: help; }
+.writes-table td { white-space: nowrap; }
+.writes-note { margin: 10px 0 0; line-height: 1.55; }
 
 .form-feedback { margin-top: 8px; font-size: 12.5px; min-height: 18px; }
 .form-feedback.ok { color: var(--ok); }

@@ -43,13 +43,60 @@
     <div class="checkpoint-box">
       <div class="checkpoint-head">
         <div>
-          <h3>截断尝试 <code>PRAGMA wal_checkpoint(TRUNCATE)</code></h3>
-          <p class="hint">SQLite 返回 <code>(busy, log, checkpointed)</code>；busy=1 表示有读事务占用了 WAL，无法截断。</p>
+          <h3>检查点操作</h3>
+          <p class="hint">SQLite 返回 <code>(busy, log, checkpointed)</code>；busy=1 表示有读事务占用了 WAL，无法完成检查点。</p>
         </div>
-        <button class="btn" id="btn-checkpoint" type="button">立即尝试截断</button>
+        <div class="checkpoint-actions">
+          <button class="btn" id="btn-checkpoint" type="button">立即尝试截断</button>
+          <button class="btn btn-ghost" id="btn-restart-checkpoint" type="button"
+                  title="PRAGMA wal_checkpoint(RESTART)：保留 WAL 文件大小，让后续写入从第 1 帧复用文件">RESTART 检查点</button>
+        </div>
       </div>
+      <p class="hint checkpoint-hint">截断 = <code>TRUNCATE</code>，检查点后 WAL 变为 0 字节；RESTART 不改变文件大小，但下一次提交会换一代 salt 从第 1 帧写起，写入台账按新代帧数计。</p>
       <div id="checkpoint-result" class="checkpoint-result empty">尚未尝试</div>
+      <div id="restart-result" class="checkpoint-result empty">尚未执行 RESTART</div>
     </div>
+  </section>
+
+  <section class="panel writes-panel" id="writes-panel">
+    <div class="panel-head">
+      <h2>本次运行写入记录</h2>
+      <span class="hint">最近 {{ write_ledger_page }} 笔生效的补录 / 更正 · 每笔显示该次提交写入的 WAL 帧数</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table writes-table" id="writes-table">
+        <thead>
+          <tr>
+            <th>序号</th><th>扫描编号</th><th>操作</th><th>修订版本</th>
+            <th>WAL 帧数</th><th>提交时间</th>
+          </tr>
+        </thead>
+        <tbody id="writes-body">
+          {% for w in writes %}
+          <tr>
+            <td class="mono">{{ w.seq }}</td>
+            <td class="mono">#{{ w.scan_id }} <span class="muted">{{ w.waybill_no }}</span></td>
+            <td>{{ '补录' if w.action == 'insert' else '更正' }}</td>
+            <td>{% if w.revision > 1 %}<span class="rev">v{{ w.revision }}</span>{% else %}v1{% endif %}</td>
+            <td>
+              {% if w.measured %}
+              <span class="frames">{{ w.frames }} 帧</span>
+              {% else %}
+              <span class="frames-unmeasured" title="{{ w.reason or 'WAL 帧表不可读' }}">未测得</span>
+              {% endif %}
+            </td>
+            <td class="mono">{{ w.at }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="muted">本次运行还没有提交过补录或更正。</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="hint writes-note">
+      帧数由提交前后读取 WAL 帧表得出，不触发检查点；即使文件大小没变（RESTART 后复用），也按本次写入的帧数计。
+      失败请求和内容未变化的更正不会进入此列表。已提交但未能测得帧数的记录标为“未测得”，扫描本身照常生效。
+    </p>
   </section>
 
   <section class="panel reports-panel">

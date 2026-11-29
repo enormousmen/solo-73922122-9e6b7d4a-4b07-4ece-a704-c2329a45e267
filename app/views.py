@@ -16,7 +16,7 @@ from flask import (
     url_for,
 )
 
-from .db import SCAN_TYPES, utc_now_str
+from .db import SCAN_TYPES, WRITE_LEDGER_PAGE, utc_now_str
 from .reports import ORDER_LABELS, ReportError, ReportNotFound
 
 
@@ -119,6 +119,7 @@ def _checkpoint_payload(checkpoint: dict) -> dict:
         return None
     return {
         "trigger": checkpoint.get("trigger"),
+        "mode": checkpoint.get("mode", "TRUNCATE"),
         "at": checkpoint.get("at"),
         "busy": checkpoint.get("busy"),
         "log": checkpoint.get("log"),
@@ -145,7 +146,12 @@ def _state_payload() -> dict:
         "stats": stats,
         "pinned_reports": [r["token"] for r in reports if r["wal_pinned"]],
         "reports": reports,
+        "writes": store.effective_writes(WRITE_LEDGER_PAGE),
         "last_checkpoint": _checkpoint_payload(store.last_checkpoint),
+        "last_checkpoints": {
+            trigger: _checkpoint_payload(cp)
+            for trigger, cp in store.last_checkpoint_by_trigger.items()
+        },
         "server_time": utc_now_str(),
     }
 
@@ -163,6 +169,8 @@ def dashboard():
         recent_scans=store.recent_scans(12),
         waybills=store.all_waybills(),
         audit=store.recent_audit(8),
+        writes=store.effective_writes(WRITE_LEDGER_PAGE),
+        write_ledger_page=WRITE_LEDGER_PAGE,
         default_page_size=current_app.config["DEFAULT_PAGE_SIZE"],
         order_labels=ORDER_LABELS,
     )
@@ -197,13 +205,18 @@ def api_state():
 
 @bp.post("/api/checkpoint")
 def api_checkpoint():
-    checkpoint = _store().try_checkpoint(trigger="manual")
+    payload = _payload()
+    mode = str(payload.get("mode") or request.args.get("mode") or "TRUNCATE").upper()
+    if mode not in ("TRUNCATE", "RESTART"):
+        raise ReportError("mode 只能是 TRUNCATE 或 RESTART")
+    store = _store()
+    checkpoint = store.try_checkpoint(trigger="manual", mode=mode)
     return jsonify(
         {
             "ok": True,
             "checkpoint": _checkpoint_payload(checkpoint),
-            "wal_bytes": _store().current_wal_size(),
-            "db_bytes": _store().database_size(),
+            "wal_bytes": store.current_wal_size(),
+            "db_bytes": store.database_size(),
             "pinned_reports": _registry().pinned_tokens(),
         }
     )
@@ -213,7 +226,7 @@ def api_checkpoint():
 def api_add_scan():
     fields = _normalise_scan_fields(_payload(), require_all=True)
     try:
-        row = _store().add_scan(**fields)
+        row, entry = _store().add_scan(**fields)
     except sqlite3.OperationalError as exc:
         raise ScanWriteError(f"写连接未能提交（{exc}）；请稍后重试，已打开的报表快照不受影响")
     return (
@@ -221,6 +234,7 @@ def api_add_scan():
             {
                 "ok": True,
                 "scan": row,
+                "write": entry,
                 "via": "补录（独立写连接，不影响已打开报表的快照）",
                 "wal_bytes": _store().current_wal_size(),
             }
@@ -235,7 +249,7 @@ def api_correct_scan(scan_id: int):
     if not fields:
         raise ReportError("没有提交任何需要更正的字段")
     try:
-        row, changed = _store().correct_scan(scan_id, fields)
+        row, changed, entry = _store().correct_scan(scan_id, fields)
     except KeyError as exc:
         raise ReportError(str(exc).strip("'"), 404)
     except sqlite3.OperationalError as exc:
@@ -245,6 +259,7 @@ def api_correct_scan(scan_id: int):
             "ok": True,
             "changed": changed,
             "scan": row,
+            "write": entry,
             "via": "更正（独立写连接，不影响已打开报表的快照）",
             "wal_bytes": _store().current_wal_size(),
         }
